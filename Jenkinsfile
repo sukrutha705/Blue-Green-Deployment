@@ -1,7 +1,3 @@
-
-cd ~/blue-green-deployment
-
-cat > Jenkinsfile <<'EOF'
 pipeline {
     agent any
 
@@ -261,4 +257,3 @@ pipeline {
         }
     }
 }
-EOF
