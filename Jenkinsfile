@@ -1,0 +1,264 @@
+
+cd ~/blue-green-deployment
+
+cat > Jenkinsfile <<'EOF'
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        DOCKER_NETWORK = 'blue-green-deployment_default'
+        ROUTER = 'traffic-router'
+        ROUTER_CONFIG = '/workspace/nginx/default.conf'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo 'Source code checked out successfully.'
+            }
+        }
+
+        stage('Blue-Green Deployment') {
+            steps {
+                sh '''
+                    set -Eeuo pipefail
+
+                    ACTIVE=""
+                    TARGET=""
+                    CONTAINER=""
+                    OLD_IMAGE=""
+                    OLD_STOPPED=0
+                    CANDIDATE=""
+                    DEPLOY_SUCCESS=0
+                    BACKUP_READY=0
+
+                    BACKUP="$WORKSPACE/nginx-default.conf.backup"
+                    TEMP_CONFIG="$WORKSPACE/nginx-default.conf.new"
+
+                    rm -f "$BACKUP" "$TEMP_CONFIG"
+
+                    rollback() {
+                        STATUS=$?
+                        trap - EXIT
+                        set +e
+
+                        if [ "$STATUS" -ne 0 ] && [ "$DEPLOY_SUCCESS" -ne 1 ]; then
+
+                            echo "!!! DEPLOYMENT FAILED - STARTING ROLLBACK !!!"
+
+                            # Remove candidate container if present
+                            if [ -n "$CANDIDATE" ]; then
+                                docker rm -f "$CANDIDATE" 2>/dev/null
+                            fi
+
+                            # Restore the previous target container
+                            if [ "$OLD_STOPPED" = "1" ] && [ -n "$OLD_IMAGE" ]; then
+
+                                echo "Restoring previous $TARGET container..."
+
+                                docker rm -f "$CONTAINER" 2>/dev/null
+
+                                if [ "$TARGET" = "blue" ]; then
+                                    PORT=8081
+                                else
+                                    PORT=8082
+                                fi
+
+                                docker run -d \
+                                    --name "$CONTAINER" \
+                                    --restart unless-stopped \
+                                    --network "$DOCKER_NETWORK" \
+                                    --network-alias "$TARGET" \
+                                    -p "$PORT:80" \
+                                    "$OLD_IMAGE"
+                            fi
+
+                            # Restore previous Nginx configuration
+                            if [ "$BACKUP_READY" = "1" ] && [ -f "$BACKUP" ]; then
+
+                                cat "$BACKUP" > "$ROUTER_CONFIG"
+
+                                docker exec "$ROUTER" nginx -t &&
+                                docker exec "$ROUTER" nginx -s reload
+                            fi
+
+                            echo "Rollback procedure finished."
+                        fi
+
+                        exit "$STATUS"
+                    }
+
+                    trap rollback EXIT
+
+                    echo "===== 1. DETECT ACTIVE ENVIRONMENT ====="
+
+                    CURRENT=$(curl -fsS "http://$ROUTER")
+
+                    if echo "$CURRENT" | grep -q "BLUE"; then
+                        ACTIVE="blue"
+                        TARGET="green"
+
+                    elif echo "$CURRENT" | grep -q "GREEN"; then
+                        ACTIVE="green"
+                        TARGET="blue"
+
+                    else
+                        echo "Cannot identify active environment."
+                        exit 1
+                    fi
+
+                    echo "Active environment: $ACTIVE"
+                    echo "Deployment target: $TARGET"
+
+                    if [ "$TARGET" = "blue" ]; then
+                        PORT=8081
+                    else
+                        PORT=8082
+                    fi
+
+                    CONTAINER="vvce-$TARGET"
+                    IMAGE="vvce-$TARGET:build-$BUILD_NUMBER"
+                    CANDIDATE="vvce-$TARGET-candidate-$BUILD_NUMBER"
+
+                    echo "===== 2. BUILD NEW IMAGE ====="
+
+                    docker build \
+                        -t "$IMAGE" \
+                        "$WORKSPACE/$TARGET"
+
+                    OLD_IMAGE=$(docker inspect \
+                        --format='{{.Image}}' "$CONTAINER")
+
+                    cp "$ROUTER_CONFIG" "$BACKUP"
+                    BACKUP_READY=1
+
+                    echo "Previous image: $OLD_IMAGE"
+
+                    echo "===== 3. DEPLOY CANDIDATE ====="
+
+                    docker run -d \
+                        --name "$CANDIDATE" \
+                        --network "$DOCKER_NETWORK" \
+                        "$IMAGE"
+
+                    echo "===== 4. CANDIDATE HEALTH CHECK ====="
+
+                    HEALTHY=0
+
+                    for i in $(seq 1 15); do
+
+                        if curl -fsS "http://$CANDIDATE/" > /dev/null; then
+                            HEALTHY=1
+                            break
+                        fi
+
+                        echo "Waiting for candidate... ($i/15)"
+                        sleep 2
+                    done
+
+                    if [ "$HEALTHY" != "1" ]; then
+                        echo "Candidate health check failed."
+                        exit 1
+                    fi
+
+                    echo "Candidate passed health checks."
+
+                    docker rm -f "$CANDIDATE"
+                    CANDIDATE=""
+
+                    echo "===== 5. PROMOTE NEW VERSION ====="
+
+                    docker stop "$CONTAINER"
+                    OLD_STOPPED=1
+
+                    docker rm "$CONTAINER"
+
+                    docker run -d \
+                        --name "$CONTAINER" \
+                        --restart unless-stopped \
+                        --network "$DOCKER_NETWORK" \
+                        --network-alias "$TARGET" \
+                        -p "$PORT:80" \
+                        "$IMAGE"
+
+                    echo "New container started."
+
+                    echo "===== 6. PROMOTED CONTAINER HEALTH CHECK ====="
+
+                    FINAL_HEALTHY=0
+
+                    for i in $(seq 1 15); do
+
+                        if curl -fsS "http://$CONTAINER/" > /dev/null; then
+                            FINAL_HEALTHY=1
+                            break
+                        fi
+
+                        echo "Waiting for promoted container... ($i/15)"
+                        sleep 2
+                    done
+
+                    if [ "$FINAL_HEALTHY" != "1" ]; then
+                        echo "Promoted container failed health check."
+                        exit 1
+                    fi
+
+                    echo "New container is healthy."
+
+                    echo "===== 7. SWITCH NGINX TRAFFIC ====="
+
+                    sed -E \
+                        "s#proxy_pass http://[^:]+:80;#proxy_pass http://${TARGET}:80;#" \
+                        "$ROUTER_CONFIG" > "$TEMP_CONFIG"
+
+                    cat "$TEMP_CONFIG" > "$ROUTER_CONFIG"
+
+                    docker exec "$ROUTER" nginx -t
+                    docker exec "$ROUTER" nginx -s reload
+
+                    echo "Nginx traffic switched to $TARGET."
+
+                    echo "===== 8. POST-DEPLOYMENT VALIDATION ====="
+
+                    sleep 2
+
+                    LIVE=$(curl -fsS "http://$ROUTER")
+
+                    if ! echo "$LIVE" | grep -q "${TARGET^^}"; then
+                        echo "Live traffic validation failed."
+                        exit 1
+                    fi
+
+                    echo "Live traffic is serving $TARGET successfully."
+
+                    DEPLOY_SUCCESS=1
+
+                    rm -f "$BACKUP" "$TEMP_CONFIG" || true
+
+                    echo "===== DEPLOYMENT SUCCESSFUL ====="
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Blue-Green deployment completed successfully!'
+        }
+
+        failure {
+            echo 'Deployment failed. Check the logs and rollback output.'
+        }
+
+        always {
+            echo 'Pipeline execution finished.'
+        }
+    }
+}
+EOF

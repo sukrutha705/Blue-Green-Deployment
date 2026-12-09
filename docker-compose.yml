@@ -1,0 +1,25 @@
+
+
+services:
+  blue:
+    image: vvce-blue:v1
+    container_name: vvce-blue
+    ports:
+      - "8081:80"
+
+  green:
+    image: vvce-green:v2
+    container_name: vvce-green
+    ports:
+      - "8082:80"
+
+  nginx:
+    image: nginx:alpine
+    container_name: traffic-router
+    ports:
+      - "8088:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf
+    depends_on:
+      - blue
+      - green
