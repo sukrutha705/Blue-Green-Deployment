@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -45,17 +46,13 @@ pipeline {
                         set +e
 
                         if [ "$STATUS" -ne 0 ] && [ "$DEPLOY_SUCCESS" -ne 1 ]; then
-
                             echo "!!! DEPLOYMENT FAILED - STARTING ROLLBACK !!!"
 
-                            # Remove candidate container if present
                             if [ -n "$CANDIDATE" ]; then
                                 docker rm -f "$CANDIDATE" 2>/dev/null
                             fi
 
-                            # Restore the previous target container
                             if [ "$OLD_STOPPED" = "1" ] && [ -n "$OLD_IMAGE" ]; then
-
                                 echo "Restoring previous $TARGET container..."
 
                                 docker rm -f "$CONTAINER" 2>/dev/null
@@ -75,9 +72,7 @@ pipeline {
                                     "$OLD_IMAGE"
                             fi
 
-                            # Restore previous Nginx configuration
                             if [ "$BACKUP_READY" = "1" ] && [ -f "$BACKUP" ]; then
-
                                 cat "$BACKUP" > "$ROUTER_CONFIG"
 
                                 docker exec "$ROUTER" nginx -t &&
@@ -99,11 +94,9 @@ pipeline {
                     if echo "$CURRENT" | grep -q "BLUE"; then
                         ACTIVE="blue"
                         TARGET="green"
-
                     elif echo "$CURRENT" | grep -q "GREEN"; then
                         ACTIVE="green"
                         TARGET="blue"
-
                     else
                         echo "Cannot identify active environment."
                         exit 1
@@ -147,14 +140,22 @@ pipeline {
 
                     HEALTHY=0
 
-                    for i in $(seq 1 15); do
+                    for i in $(seq 1 20); do
+                        STATUS=$(docker inspect \
+                            --format='{{.State.Health.Status}}' \
+                            "$CANDIDATE" 2>/dev/null || echo "starting")
 
-                        if curl -fsS "http://$CANDIDATE/" > /dev/null; then
+                        echo "Candidate status: $STATUS"
+
+                        if [ "$STATUS" = "healthy" ]; then
                             HEALTHY=1
                             break
                         fi
 
-                        echo "Waiting for candidate... ($i/15)"
+                        if [ "$STATUS" = "unhealthy" ]; then
+                            break
+                        fi
+
                         sleep 2
                     done
 
@@ -163,7 +164,7 @@ pipeline {
                         exit 1
                     fi
 
-                    echo "Candidate passed health checks."
+                    echo "Candidate passed Docker health checks."
 
                     docker rm -f "$CANDIDATE"
                     CANDIDATE=""
@@ -189,14 +190,22 @@ pipeline {
 
                     FINAL_HEALTHY=0
 
-                    for i in $(seq 1 15); do
+                    for i in $(seq 1 20); do
+                        STATUS=$(docker inspect \
+                            --format='{{.State.Health.Status}}' \
+                            "$CONTAINER" 2>/dev/null || echo "starting")
 
-                        if curl -fsS "http://$CONTAINER/" > /dev/null; then
+                        echo "Promoted container status: $STATUS"
+
+                        if [ "$STATUS" = "healthy" ]; then
                             FINAL_HEALTHY=1
                             break
                         fi
 
-                        echo "Waiting for promoted container... ($i/15)"
+                        if [ "$STATUS" = "unhealthy" ]; then
+                            break
+                        fi
+
                         sleep 2
                     done
 
@@ -205,7 +214,7 @@ pipeline {
                         exit 1
                     fi
 
-                    echo "New container is healthy."
+                    echo "Promoted container is healthy."
 
                     echo "===== 7. SWITCH NGINX TRAFFIC ====="
 
