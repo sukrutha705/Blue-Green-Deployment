@@ -226,7 +226,9 @@ pipeline {
 
                     LIVE=$(curl -fsS "http://$ROUTER")
 
-                    if ! echo "$LIVE" | grep -q "${TARGET^^}"; then
+                    EXPECTED=$(printf "%s" "$TARGET" | tr "[:lower:]" "[:upper:]")
+
+                    if ! echo "$LIVE" | grep -q "$EXPECTED"; then
                         echo "Live traffic validation failed."
                         exit 1
                     fi
