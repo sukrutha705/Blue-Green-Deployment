@@ -11,6 +11,7 @@ pipeline {
         DOCKER_NETWORK = 'blue-green-deployment_default'
         ROUTER = 'traffic-router'
         ROUTER_CONFIG = '/workspace/nginx/default.conf'
+        HISTORY = '/var/jenkins_home/deployment-history.csv'
     }
 
     stages {
@@ -38,6 +39,12 @@ pipeline {
                     BACKUP="$WORKSPACE/nginx-default.conf.backup"
                     TEMP_CONFIG="$WORKSPACE/nginx-default.conf.new"
 
+                    mkdir -p "$(dirname "$HISTORY")"
+
+                    if [ ! -f "$HISTORY" ]; then
+                        echo '"Timestamp","Build","Previous Environment","Target Environment","Version","Result"' > "$HISTORY"
+                    fi
+
                     rm -f "$BACKUP" "$TEMP_CONFIG"
 
                     rollback() {
@@ -49,12 +56,10 @@ pipeline {
 
                             echo "!!! DEPLOYMENT FAILED - STARTING ROLLBACK !!!"
 
-                            # Remove candidate container
                             if [ -n "$CANDIDATE" ]; then
                                 docker rm -f "$CANDIDATE" 2>/dev/null
                             fi
 
-                            # Restore previous target container
                             if [ "$OLD_STOPPED" = "1" ] && [ -n "$OLD_IMAGE" ]; then
 
                                 echo "Restoring previous $TARGET container..."
@@ -73,7 +78,6 @@ pipeline {
                                     "$OLD_IMAGE"
                             fi
 
-                            # Restore previous Nginx configuration
                             if [ "$BACKUP_READY" = "1" ] && [ -f "$BACKUP" ]; then
 
                                 cat "$BACKUP" > "$ROUTER_CONFIG"
@@ -83,6 +87,13 @@ pipeline {
                             fi
 
                             echo "Rollback procedure finished."
+
+                            printf '"%s","%s","%s","%s","%s","FAILURE"\\n' \
+                                "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+                                "$BUILD_NUMBER" \
+                                "$ACTIVE" \
+                                "$TARGET" \
+                                "$EXPECTED" >> "$HISTORY"
                         fi
 
                         exit "$STATUS"
@@ -97,11 +108,9 @@ pipeline {
                     if echo "$CURRENT" | grep -q "BLUE"; then
                         ACTIVE="blue"
                         TARGET="green"
-
                     elif echo "$CURRENT" | grep -q "GREEN"; then
                         ACTIVE="green"
                         TARGET="blue"
-
                     else
                         echo "Cannot identify active environment."
                         exit 1
@@ -264,6 +273,13 @@ pipeline {
 
                     DEPLOY_SUCCESS=1
 
+                    printf '"%s","%s","%s","%s","%s","SUCCESS"\\n' \
+                        "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+                        "$BUILD_NUMBER" \
+                        "$ACTIVE" \
+                        "$TARGET" \
+                        "$EXPECTED" >> "$HISTORY"
+
                     rm -f "$BACKUP" "$TEMP_CONFIG" || true
 
                     echo "===== DEPLOYMENT SUCCESSFUL ====="
@@ -282,6 +298,15 @@ pipeline {
         }
 
         always {
+            sh '''
+                if [ -f "$HISTORY" ]; then
+                    cp "$HISTORY" "$WORKSPACE/deployment-history.csv"
+                fi
+            '''
+
+            archiveArtifacts artifacts: 'deployment-history.csv',
+                             allowEmptyArchive: true
+
             echo 'Pipeline execution finished.'
         }
     }
