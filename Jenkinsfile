@@ -46,22 +46,23 @@ pipeline {
                         set +e
 
                         if [ "$STATUS" -ne 0 ] && [ "$DEPLOY_SUCCESS" -ne 1 ]; then
+
                             echo "!!! DEPLOYMENT FAILED - STARTING ROLLBACK !!!"
 
+                            # Remove candidate container
                             if [ -n "$CANDIDATE" ]; then
                                 docker rm -f "$CANDIDATE" 2>/dev/null
                             fi
 
+                            # Restore previous target container
                             if [ "$OLD_STOPPED" = "1" ] && [ -n "$OLD_IMAGE" ]; then
+
                                 echo "Restoring previous $TARGET container..."
 
                                 docker rm -f "$CONTAINER" 2>/dev/null
 
-                                if [ "$TARGET" = "blue" ]; then
-                                    PORT=8081
-                                else
-                                    PORT=8082
-                                fi
+                                PORT=8082
+                                [ "$TARGET" = "blue" ] && PORT=8081
 
                                 docker run -d \
                                     --name "$CONTAINER" \
@@ -72,7 +73,9 @@ pipeline {
                                     "$OLD_IMAGE"
                             fi
 
+                            # Restore previous Nginx configuration
                             if [ "$BACKUP_READY" = "1" ] && [ -f "$BACKUP" ]; then
+
                                 cat "$BACKUP" > "$ROUTER_CONFIG"
 
                                 docker exec "$ROUTER" nginx -t &&
@@ -94,9 +97,11 @@ pipeline {
                     if echo "$CURRENT" | grep -q "BLUE"; then
                         ACTIVE="blue"
                         TARGET="green"
+
                     elif echo "$CURRENT" | grep -q "GREEN"; then
                         ACTIVE="green"
                         TARGET="blue"
+
                     else
                         echo "Cannot identify active environment."
                         exit 1
@@ -105,15 +110,14 @@ pipeline {
                     echo "Active environment: $ACTIVE"
                     echo "Deployment target: $TARGET"
 
-                    if [ "$TARGET" = "blue" ]; then
-                        PORT=8081
-                    else
-                        PORT=8082
-                    fi
+                    PORT=8082
+                    [ "$TARGET" = "blue" ] && PORT=8081
 
                     CONTAINER="vvce-$TARGET"
                     IMAGE="vvce-$TARGET:build-$BUILD_NUMBER"
                     CANDIDATE="vvce-$TARGET-candidate-$BUILD_NUMBER"
+
+                    EXPECTED=$(printf "%s" "$TARGET" | tr "[:lower:]" "[:upper:]")
 
                     echo "===== 2. BUILD NEW IMAGE ====="
 
@@ -141,6 +145,7 @@ pipeline {
                     HEALTHY=0
 
                     for i in $(seq 1 20); do
+
                         STATUS=$(docker inspect \
                             --format='{{.State.Health.Status}}' \
                             "$CANDIDATE" 2>/dev/null || echo "starting")
@@ -166,10 +171,24 @@ pipeline {
 
                     echo "Candidate passed Docker health checks."
 
+                    echo "===== 5. PRE-DEPLOYMENT SMOKE TEST ====="
+
+                    if docker exec "$CANDIDATE" \
+                        wget -q -O - http://127.0.0.1/ | grep -q "$EXPECTED"; then
+
+                        echo "Pre-deployment test PASSED."
+                        echo "Expected application version: $EXPECTED"
+
+                    else
+                        echo "Pre-deployment test FAILED."
+                        echo "Expected version: $EXPECTED"
+                        exit 1
+                    fi
+
                     docker rm -f "$CANDIDATE"
                     CANDIDATE=""
 
-                    echo "===== 5. PROMOTE NEW VERSION ====="
+                    echo "===== 6. PROMOTE NEW VERSION ====="
 
                     docker stop "$CONTAINER"
                     OLD_STOPPED=1
@@ -186,11 +205,12 @@ pipeline {
 
                     echo "New container started."
 
-                    echo "===== 6. PROMOTED CONTAINER HEALTH CHECK ====="
+                    echo "===== 7. PROMOTED CONTAINER HEALTH CHECK ====="
 
                     FINAL_HEALTHY=0
 
                     for i in $(seq 1 20); do
+
                         STATUS=$(docker inspect \
                             --format='{{.State.Health.Status}}' \
                             "$CONTAINER" 2>/dev/null || echo "starting")
@@ -210,13 +230,13 @@ pipeline {
                     done
 
                     if [ "$FINAL_HEALTHY" != "1" ]; then
-                        echo "Promoted container failed health check."
+                        echo "Promoted container health check failed."
                         exit 1
                     fi
 
                     echo "Promoted container is healthy."
 
-                    echo "===== 7. SWITCH NGINX TRAFFIC ====="
+                    echo "===== 8. SWITCH NGINX TRAFFIC ====="
 
                     sed -E \
                         "s#proxy_pass http://[^:]+:80;#proxy_pass http://${TARGET}:80;#" \
@@ -229,13 +249,11 @@ pipeline {
 
                     echo "Nginx traffic switched to $TARGET."
 
-                    echo "===== 8. POST-DEPLOYMENT VALIDATION ====="
+                    echo "===== 9. POST-DEPLOYMENT VALIDATION ====="
 
                     sleep 2
 
                     LIVE=$(curl -fsS "http://$ROUTER")
-
-                    EXPECTED=$(printf "%s" "$TARGET" | tr "[:lower:]" "[:upper:]")
 
                     if ! echo "$LIVE" | grep -q "$EXPECTED"; then
                         echo "Live traffic validation failed."
